@@ -1,0 +1,792 @@
+import React, { useState, useRef, useMemo } from "react";
+
+/* ============================================================
+   WORLD CUP 26 — MATCHDAY ONE PRICING DESK  (v3)
+   10,000 Monte Carlo sims per game, seeded & reproducible.
+   · Bet builder = full player prop ladders (goals, assists,
+     SOT, shots, fouls, fouls drawn, yellow, red)
+   · Referee profiles feed the foul/card engine; confirmed
+     appointments pre-set, the rest selectable.
+   · Within-game legs priced jointly (correlation captured);
+     cross-game legs multiply (independent).
+   ============================================================ */
+
+// ---------- RNG + samplers ----------
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function pois(rng, lam) {
+  if (lam <= 0) return 0;
+  const L = Math.exp(-lam);
+  let k = 0, p = 1;
+  do { k++; p *= rng(); } while (p > L);
+  return k - 1;
+}
+function binomHit(rng, n, p) { // true if ≥1 success
+  for (let i = 0; i < n; i++) if (rng() < p) return true;
+  return false;
+}
+
+// ---------- Team priors ----------
+const TEAMS = {
+  MEX: { n: "Mexico", f: "🇲🇽", att: 1.15, def: 0.95, foul: 1.10, disc: 1.00, vol: 1.05 },
+  RSA: { n: "South Africa", f: "🇿🇦", att: 0.75, def: 1.10, foul: 1.10, disc: 1.05, vol: 0.90 },
+  KOR: { n: "South Korea", f: "🇰🇷", att: 0.95, def: 1.00, foul: 1.00, disc: 0.95, vol: 1.00 },
+  CZE: { n: "Czechia", f: "🇨🇿", att: 0.95, def: 1.00, foul: 1.00, disc: 1.00, vol: 0.95 },
+  CAN: { n: "Canada", f: "🇨🇦", att: 1.00, def: 0.95, foul: 1.00, disc: 1.00, vol: 1.00 },
+  BIH: { n: "Bosnia & Herz.", f: "🇧🇦", att: 0.85, def: 1.05, foul: 1.10, disc: 1.10, vol: 0.90 },
+  QAT: { n: "Qatar", f: "🇶🇦", att: 0.70, def: 1.20, foul: 1.10, disc: 1.10, vol: 0.80 },
+  SUI: { n: "Switzerland", f: "🇨🇭", att: 1.05, def: 0.90, foul: 0.95, disc: 0.95, vol: 1.00 },
+  BRA: { n: "Brazil", f: "🇧🇷", att: 1.45, def: 0.80, foul: 1.00, disc: 1.00, vol: 1.20 },
+  MAR: { n: "Morocco", f: "🇲🇦", att: 1.10, def: 0.75, foul: 1.05, disc: 1.05, vol: 1.00 },
+  HAI: { n: "Haiti", f: "🇭🇹", att: 0.62, def: 1.28, foul: 1.15, disc: 1.10, vol: 0.78 },
+  SCO: { n: "Scotland", f: "🏴󠁧󠁢󠁳󠁣󠁴󠁿", att: 0.90, def: 1.00, foul: 1.00, disc: 1.00, vol: 0.92 },
+  USA: { n: "United States", f: "🇺🇸", att: 1.10, def: 0.90, foul: 0.95, disc: 0.95, vol: 1.05 },
+  PAR: { n: "Paraguay", f: "🇵🇾", att: 0.88, def: 0.88, foul: 1.15, disc: 1.10, vol: 0.88 },
+  AUS: { n: "Australia", f: "🇦🇺", att: 0.85, def: 1.00, foul: 1.00, disc: 1.00, vol: 0.92 },
+  TUR: { n: "Türkiye", f: "🇹🇷", att: 1.05, def: 1.00, foul: 1.10, disc: 1.10, vol: 1.00 },
+  GER: { n: "Germany", f: "🇩🇪", att: 1.35, def: 0.90, foul: 0.95, disc: 0.95, vol: 1.15 },
+  CUW: { n: "Curaçao", f: "🇨🇼", att: 0.58, def: 1.30, foul: 1.10, disc: 1.05, vol: 0.75 },
+  CIV: { n: "Ivory Coast", f: "🇨🇮", att: 1.00, def: 0.95, foul: 1.05, disc: 1.00, vol: 0.98 },
+  ECU: { n: "Ecuador", f: "🇪🇨", att: 1.00, def: 0.85, foul: 1.10, disc: 1.10, vol: 0.95 },
+  NED: { n: "Netherlands", f: "🇳🇱", att: 1.30, def: 0.85, foul: 0.95, disc: 0.95, vol: 1.12 },
+  JPN: { n: "Japan", f: "🇯🇵", att: 1.15, def: 0.85, foul: 0.85, disc: 0.85, vol: 1.08 },
+  SWE: { n: "Sweden", f: "🇸🇪", att: 1.00, def: 1.00, foul: 0.95, disc: 0.95, vol: 0.98 },
+  TUN: { n: "Tunisia", f: "🇹🇳", att: 0.80, def: 0.95, foul: 1.10, disc: 1.05, vol: 0.85 },
+  ESP: { n: "Spain", f: "🇪🇸", att: 1.50, def: 0.75, foul: 0.90, disc: 0.90, vol: 1.20 },
+  CPV: { n: "Cape Verde", f: "🇨🇻", att: 0.68, def: 1.15, foul: 1.10, disc: 1.05, vol: 0.80 },
+  KSA: { n: "Saudi Arabia", f: "🇸🇦", att: 0.75, def: 1.10, foul: 1.10, disc: 1.10, vol: 0.85 },
+  URU: { n: "Uruguay", f: "🇺🇾", att: 1.10, def: 0.85, foul: 1.15, disc: 1.15, vol: 1.02 },
+  BEL: { n: "Belgium", f: "🇧🇪", att: 1.20, def: 0.95, foul: 0.95, disc: 0.95, vol: 1.08 },
+  EGY: { n: "Egypt", f: "🇪🇬", att: 0.90, def: 0.95, foul: 1.05, disc: 1.00, vol: 0.90 },
+  IRN: { n: "Iran", f: "🇮🇷", att: 0.85, def: 1.00, foul: 1.05, disc: 1.05, vol: 0.88 },
+  NZL: { n: "New Zealand", f: "🇳🇿", att: 0.65, def: 1.20, foul: 1.00, disc: 1.00, vol: 0.80 },
+  FRA: { n: "France", f: "🇫🇷", att: 1.40, def: 0.80, foul: 0.95, disc: 0.95, vol: 1.15 },
+  SEN: { n: "Senegal", f: "🇸🇳", att: 1.05, def: 0.90, foul: 1.05, disc: 1.00, vol: 1.00 },
+  IRQ: { n: "Iraq", f: "🇮🇶", att: 0.65, def: 1.15, foul: 1.10, disc: 1.10, vol: 0.80 },
+  NOR: { n: "Norway", f: "🇳🇴", att: 1.20, def: 0.95, foul: 0.95, disc: 0.95, vol: 1.05 },
+  ARG: { n: "Argentina", f: "🇦🇷", att: 1.45, def: 0.75, foul: 1.05, disc: 1.05, vol: 1.18 },
+  ALG: { n: "Algeria", f: "🇩🇿", att: 0.95, def: 0.95, foul: 1.10, disc: 1.05, vol: 0.92 },
+  AUT: { n: "Austria", f: "🇦🇹", att: 1.05, def: 0.90, foul: 1.05, disc: 1.00, vol: 1.02 },
+  JOR: { n: "Jordan", f: "🇯🇴", att: 0.70, def: 1.15, foul: 1.05, disc: 1.05, vol: 0.80 },
+  POR: { n: "Portugal", f: "🇵🇹", att: 1.40, def: 0.85, foul: 1.00, disc: 1.00, vol: 1.15 },
+  COD: { n: "DR Congo", f: "🇨🇩", att: 0.80, def: 1.00, foul: 1.10, disc: 1.05, vol: 0.85 },
+  UZB: { n: "Uzbekistan", f: "🇺🇿", att: 0.80, def: 1.05, foul: 1.05, disc: 1.05, vol: 0.85 },
+  COL: { n: "Colombia", f: "🇨🇴", att: 1.15, def: 0.85, foul: 1.10, disc: 1.05, vol: 1.05 },
+  ENG: { n: "England", f: "🏴󠁧󠁢󠁥󠁮󠁧󠁿", att: 1.30, def: 0.80, foul: 0.90, disc: 0.90, vol: 1.12 },
+  CRO: { n: "Croatia", f: "🇭🇷", att: 1.05, def: 0.90, foul: 1.00, disc: 1.00, vol: 1.00 },
+  GHA: { n: "Ghana", f: "🇬🇭", att: 0.90, def: 1.00, foul: 1.05, disc: 1.05, vol: 0.92 },
+  PAN: { n: "Panama", f: "🇵🇦", att: 0.75, def: 1.10, foul: 1.15, disc: 1.10, vol: 0.85 },
+};
+
+// ---------- Player priors ----------
+// [name, pos, goalShare%, assistShare%, nonGoalSOT/gm, offTargetShots/gm, fouls/gm, foulsDrawn/gm]
+// Shares are of the TEAM's goals; remainder goes to unlisted players.
+const PLAYERS = {
+  MEX: [["R. Jiménez","ST",26,8,1.0,1.6,1.0,1.2],["S. Giménez","ST",14,5,0.8,1.3,0.8,0.9],["J. Quiñones","W",12,12,0.7,1.3,0.9,1.7],["A. Vega","W",9,12,0.6,1.1,0.8,1.4],["Á. Fidalgo","CM",7,14,0.5,1.0,1.1,1.3],["E. Álvarez","DM",3,5,0.2,0.5,1.6,1.0]],
+  RSA: [["L. Foster","ST",28,8,0.9,1.4,0.9,1.1],["O. Appollis","W",16,12,0.6,1.1,0.9,1.5],["R. Mofokeng","W",15,12,0.6,1.2,0.8,1.5],["T. Zwane","AM",8,10,0.5,0.9,0.9,1.2],["T. Mokoena","DM",3,8,0.3,0.7,1.8,0.9]],
+  KOR: [["Son Heung-min","W",26,16,1.1,1.6,0.7,1.5],["Lee Kang-in","AM",15,16,0.8,1.4,1.0,1.6],["Cho Gue-sung","ST",13,5,0.7,1.1,1.1,1.0],["Hwang Hee-chan","W",11,8,0.6,1.1,0.9,1.2],["Hwang In-beom","CM",4,8,0.4,0.8,1.4,1.0]],
+  CZE: [["P. Schick","ST",30,5,1.1,1.5,0.9,1.0],["A. Hložek","ST",13,8,0.7,1.2,1.0,1.0],["L. Provod","AM",11,14,0.6,1.2,1.1,1.3],["T. Souček","CM",9,6,0.5,0.8,1.5,1.0]],
+  CAN: [["J. David","ST",28,8,1.1,1.5,0.8,1.0],["C. Larin","ST",13,6,0.7,1.1,0.9,0.9],["T. Buchanan","W",10,12,0.6,1.2,0.9,1.6],["A. Davies","FB",10,14,0.6,1.0,0.9,1.7],["S. Eustáquio","DM",3,8,0.3,0.6,1.6,1.0]],
+  BIH: [["E. Džeko","ST",24,8,0.9,1.3,0.9,0.9],["E. Demirović","ST",18,8,0.8,1.2,1.1,1.1],["R. Krunić","CM",4,8,0.4,0.8,1.5,1.1]],
+  QAT: [["A. Afif","AM",30,20,1.0,1.4,0.8,1.5],["Almoez Ali","ST",22,6,0.8,1.2,0.9,0.9],["A. Madibo","DM",2,4,0.2,0.4,1.7,0.8]],
+  SUI: [["B. Embolo","ST",20,8,0.9,1.3,1.1,1.1],["D. Ndoye","W",14,10,0.7,1.2,0.9,1.6],["R. Vargas","W",12,12,0.7,1.2,0.8,1.4],["G. Xhaka","DM",7,10,0.5,0.9,1.6,1.1],["R. Freuler","CM",3,6,0.3,0.6,1.3,0.9]],
+  BRA: [["Vinícius Jr","W",22,14,1.3,1.7,1.0,2.2],["Raphinha","W",16,14,1.1,1.6,1.0,1.6],["Rodrygo","W",13,10,0.9,1.4,0.7,1.3],["Estêvão","W",9,8,0.7,1.2,0.7,1.5],["B. Guimarães","CM",4,8,0.4,0.8,1.7,1.5],["Casemiro","DM",3,4,0.3,0.6,2.0,1.0]],
+  MAR: [["Y. En-Nesyri","ST",20,5,1.0,1.4,1.0,1.0],["B. Díaz","AM",15,14,0.8,1.3,0.9,1.6],["A. Ezzalzouli","W",10,10,0.6,1.2,0.8,1.6],["A. Hakimi","FB",9,14,0.6,0.9,1.2,1.4],["S. Amrabat","DM",2,4,0.2,0.5,2.0,1.1]],
+  HAI: [["D. Nazon","ST",22,8,0.7,1.1,1.0,1.0],["F. Pierrot","ST",20,6,0.7,1.0,1.3,1.1],["D. Jean Jacques","DM",3,6,0.2,0.5,1.8,0.9]],
+  SCO: [["S. McTominay","CM",20,8,0.9,1.3,1.2,1.1],["C. Adams","ST",17,6,0.8,1.2,0.9,1.0],["J. McGinn","AM",11,14,0.6,1.1,1.4,1.6],["B. Doak","W",10,10,0.6,1.2,0.7,1.6],["B. Gilmour","DM",2,6,0.2,0.5,1.3,1.0]],
+  USA: [["C. Pulisic","W",24,16,1.1,1.5,0.7,1.6],["F. Balogun","ST",15,5,0.9,1.3,0.8,0.9],["R. Pepi","ST",13,4,0.8,1.2,0.7,0.8],["T. Weah","W",10,8,0.6,1.1,0.9,1.1],["W. McKennie","CM",5,8,0.4,0.8,1.5,1.2],["T. Adams","DM",2,5,0.2,0.5,1.9,1.0]],
+  PAR: [["J. Enciso","AM",18,12,0.8,1.3,0.9,1.7],["M. Almirón","W",15,12,0.7,1.2,0.8,1.3],["A. Sanabria","ST",14,5,0.7,1.1,1.0,1.0],["M. Villasanti","CM",4,6,0.3,0.7,1.7,1.1]],
+  AUS: [["K. Yengi","ST",18,5,0.8,1.2,1.0,1.0],["J. Maclaren","ST",13,4,0.7,1.0,0.7,0.8],["C. Goodwin","W",11,12,0.6,1.0,0.8,1.3],["J. Irvine","CM",10,8,0.5,0.9,1.4,1.0]],
+  TUR: [["A. Güler","AM",16,16,0.9,1.5,0.9,1.5],["K. Yıldız","W",15,12,0.9,1.5,0.8,1.8],["H. Çalhanoğlu","CM",14,14,0.8,1.4,1.5,1.3],["K. Aktürkoğlu","W",12,10,0.7,1.2,0.8,1.3],["İ. Yüksek","DM",2,5,0.2,0.5,1.7,1.0]],
+  GER: [["F. Wirtz","AM",17,18,1.0,1.5,0.9,1.9],["J. Musiala","AM",14,12,0.9,1.4,0.7,1.9],["N. Woltemade","ST",14,6,0.9,1.3,0.9,1.1],["N. Füllkrug","ST",9,5,0.7,1.0,0.9,0.9],["J. Kimmich","FB",4,12,0.4,0.9,1.3,1.0],["A. Pavlović","DM",2,5,0.3,0.6,1.5,1.0]],
+  CUW: [["T. Chong","W",16,12,0.6,1.1,0.8,1.4],["J. Bacuna","CM",13,10,0.5,1.0,1.3,1.2],["L. Bacuna","CM",8,8,0.4,0.8,1.4,1.1]],
+  CIV: [["S. Haller","ST",18,5,0.9,1.2,0.9,1.0],["S. Adingra","W",14,12,0.7,1.2,0.7,1.5],["N. Pépé","W",11,10,0.7,1.2,0.8,1.4],["F. Kessié","CM",9,6,0.5,0.8,1.7,1.1],["I. Sangaré","DM",2,4,0.3,0.6,1.8,1.0]],
+  ECU: [["E. Valencia","ST",24,6,1.0,1.3,1.0,1.2],["K. Páez","AM",15,14,0.8,1.3,0.8,1.7],["G. Plata","W",12,10,0.7,1.2,0.9,1.5],["M. Caicedo","DM",3,6,0.3,0.7,2.0,1.2]],
+  NED: [["M. Depay","ST",20,12,1.0,1.4,0.9,1.4],["C. Gakpo","W",17,12,0.9,1.4,0.7,1.5],["X. Simons","AM",12,14,0.8,1.3,0.8,1.5],["D. Malen","W",10,6,0.7,1.1,0.6,0.9],["T. Reijnders","CM",6,8,0.5,1.0,1.0,1.1],["F. de Jong","CM",3,8,0.3,0.6,1.3,1.4]],
+  JPN: [["A. Ueda","ST",16,4,0.8,1.2,0.9,0.9],["K. Mitoma","W",15,12,0.8,1.3,0.7,1.8],["T. Kubo","W",13,14,0.8,1.3,0.7,1.6],["D. Kamada","AM",9,10,0.6,1.0,1.0,1.1],["W. Endo","DM",2,4,0.2,0.5,1.6,0.9]],
+  SWE: [["V. Gyökeres","ST",26,8,1.2,1.7,1.1,1.4],["A. Isak","ST",22,8,1.1,1.5,0.6,1.1],["D. Kulusevski","AM",11,14,0.7,1.3,0.9,1.5],["A. Elanga","W",9,10,0.6,1.1,0.6,1.1],["L. Bergvall","CM",4,6,0.4,0.8,1.2,1.1]],
+  TUN: [["S. Jaziri","ST",16,5,0.7,1.0,1.1,1.0],["H. Mejbri","AM",13,10,0.6,1.0,1.4,1.5],["E. Achouri","W",10,10,0.5,1.0,0.8,1.4],["A. Laïdouni","DM",3,6,0.3,0.7,1.7,1.2]],
+  ESP: [["L. Yamal","W",18,18,1.2,1.7,0.7,2.3],["M. Oyarzabal","ST",14,10,0.9,1.3,0.9,1.1],["N. Williams","W",12,10,0.9,1.4,0.7,2.0],["Pedri","CM",8,12,0.6,1.0,0.8,1.5],["Rodri","DM",4,6,0.4,0.9,1.5,1.0]],
+  CPV: [["D. Livramento","ST",18,6,0.7,1.1,0.9,1.0],["W. Semedo","W",14,8,0.6,1.0,0.9,1.2]],
+  KSA: [["S. Al-Dawsari","W",24,14,0.9,1.3,0.9,1.5],["F. Al-Buraikan","ST",18,6,0.8,1.2,0.8,0.9],["M. Kanno","CM",4,6,0.3,0.7,1.7,1.0]],
+  URU: [["D. Núñez","ST",22,8,1.1,1.6,1.0,1.3],["F. Valverde","CM",13,10,0.9,1.6,1.3,1.2],["F. Pellistri","W",9,8,0.5,1.0,0.7,1.2],["R. Bentancur","CM",6,8,0.4,0.8,1.5,1.2],["M. Ugarte","DM",2,4,0.2,0.5,2.1,1.0]],
+  BEL: [["R. Lukaku","ST",22,10,1.0,1.4,1.0,1.1],["L. Openda","ST",14,6,0.9,1.3,0.8,1.0],["J. Doku","W",12,10,0.8,1.4,0.7,2.4],["K. De Bruyne","AM",12,22,0.8,1.4,0.9,1.2],["Y. Tielemans","CM",5,8,0.4,0.9,1.2,1.0],["A. Onana","DM",3,4,0.3,0.7,1.7,1.1]],
+  EGY: [["M. Salah","W",32,18,1.3,1.7,0.5,1.5],["O. Marmoush","ST",20,12,1.0,1.5,0.8,1.3],["Mostafa Mohamed","ST",11,4,0.7,1.0,1.2,1.0],["H. Fathi","DM",2,4,0.2,0.5,1.7,0.9]],
+  IRN: [["M. Taremi","ST",26,10,1.0,1.4,1.1,1.2],["S. Azmoun","ST",17,8,0.8,1.2,1.0,1.0],["A. Jahanbakhsh","W",10,8,0.6,1.0,0.9,1.2],["S. Ezatolahi","DM",2,4,0.2,0.5,1.8,0.9]],
+  NZL: [["C. Wood","ST",32,6,1.1,1.4,1.0,1.1],["B. Waine","ST",10,4,0.5,0.8,0.8,0.8],["M. Stamenić","CM",4,6,0.3,0.7,1.6,1.0]],
+  FRA: [["K. Mbappé","ST",28,14,1.4,1.8,0.7,1.9],["O. Dembélé","W",13,14,1.0,1.6,0.7,1.7],["M. Olise","AM",12,16,0.9,1.5,0.9,1.6],["B. Barcola","W",9,10,0.8,1.3,0.6,1.6],["A. Tchouaméni","DM",3,4,0.3,0.7,1.7,1.0],["E. Camavinga","CM",2,5,0.3,0.6,1.6,1.2]],
+  SEN: [["S. Mané","W",18,10,0.9,1.3,0.9,1.4],["N. Jackson","ST",16,6,0.9,1.4,1.1,1.2],["I. Sarr","W",14,10,0.8,1.3,0.8,1.5],["B. Dia","ST",9,6,0.6,1.0,0.8,0.9],["P. M. Sarr","CM",4,8,0.4,0.8,1.5,1.2]],
+  IRQ: [["A. Hussein","ST",24,8,0.8,1.2,1.2,1.1],["A. Al-Hamadi","ST",13,5,0.6,1.0,0.8,0.9],["Z. Iqbal","CM",5,8,0.4,0.8,1.2,1.2]],
+  NOR: [["E. Haaland","ST",32,6,1.4,1.7,0.8,1.3],["A. Sørloth","ST",13,5,0.9,1.3,1.0,1.0],["M. Ødegaard","AM",9,18,0.7,1.3,0.9,1.4],["A. Nusa","W",8,10,0.6,1.2,0.7,1.7],["S. Berge","DM",2,4,0.3,0.6,1.5,1.0]],
+  ARG: [["L. Messi","AM",20,18,1.2,1.7,0.5,1.6],["L. Martínez","ST",18,6,1.0,1.5,1.0,1.1],["J. Álvarez","ST",15,8,1.0,1.4,0.9,1.1],["A. Mac Allister","CM",5,10,0.5,0.9,1.3,1.2],["R. De Paul","CM",4,10,0.4,0.9,1.6,1.4]],
+  ALG: [["M. Amoura","ST",20,10,0.9,1.4,0.8,1.3],["A. Gouiri","ST",14,8,0.8,1.2,0.8,1.1],["R. Mahrez","W",12,14,0.7,1.2,0.5,1.2],["B. Bounedjah","ST",9,4,0.6,0.9,1.0,0.9],["I. Bennacer","CM",2,6,0.3,0.6,1.5,1.2]],
+  AUT: [["M. Arnautović","ST",14,6,0.8,1.1,1.2,1.1],["C. Baumgartner","AM",14,10,0.7,1.2,1.1,1.3],["M. Gregoritsch","ST",12,5,0.7,1.0,0.8,0.8],["M. Sabitzer","CM",10,10,0.6,1.1,1.4,1.2],["K. Laimer","CM",3,6,0.3,0.7,1.7,1.2],["N. Seiwald","DM",2,4,0.2,0.5,1.6,0.9]],
+  JOR: [["M. Al-Naimat","ST",22,8,0.8,1.1,1.0,1.0],["Y. Al-Tamari","W",18,12,0.7,1.2,0.8,1.5]],
+  POR: [["C. Ronaldo","ST",20,6,1.2,1.7,0.8,1.0],["G. Ramos","ST",12,5,0.8,1.2,0.8,0.9],["R. Leão","W",12,10,0.9,1.5,0.7,1.8],["B. Fernandes","AM",11,20,0.8,1.6,1.4,1.4],["Vitinha","CM",4,8,0.4,0.9,1.1,1.2],["J. Neves","CM",3,8,0.4,0.8,1.5,1.3]],
+  COD: [["C. Bakambu","ST",18,6,0.7,1.1,0.9,0.9],["Y. Wissa","ST",16,6,0.8,1.2,0.8,1.0],["C. Pickel","CM",3,5,0.3,0.6,1.6,1.1]],
+  UZB: [["E. Shomurodov","ST",24,8,0.8,1.2,0.9,1.0],["A. Fayzullaev","AM",14,12,0.6,1.1,0.9,1.4]],
+  COL: [["L. Díaz","W",20,12,1.0,1.6,0.8,1.9],["J. Durán","ST",14,5,0.9,1.3,0.9,1.1],["James Rodríguez","AM",12,20,0.7,1.2,0.8,1.3],["R. Ríos","CM",4,7,0.4,0.9,1.6,1.3],["J. Lerma","DM",3,5,0.3,0.7,1.9,1.1]],
+  ENG: [["H. Kane","ST",24,10,1.2,1.6,0.9,1.2],["B. Saka","W",13,16,0.9,1.4,0.6,1.8],["J. Bellingham","AM",12,12,0.9,1.4,1.2,1.5],["C. Palmer","AM",11,14,0.8,1.5,0.6,1.3],["D. Rice","DM",3,6,0.4,0.8,1.4,1.1]],
+  CRO: [["A. Kramarić","ST",16,10,0.8,1.2,0.7,1.1],["A. Budimir","ST",15,4,0.8,1.1,1.0,1.0],["I. Perišić","W",10,10,0.6,1.0,0.8,1.1],["L. Modrić","CM",8,14,0.5,1.0,1.0,1.3],["M. Kovačić","CM",4,8,0.4,0.8,1.3,1.2],["M. Brozović","DM",3,6,0.3,0.7,1.5,1.1]],
+  GHA: [["M. Kudus","AM",18,12,0.9,1.5,0.9,2.1],["A. Semenyo","W",18,10,0.9,1.5,0.9,1.4],["I. Williams","ST",10,5,0.6,1.0,0.7,0.9],["J. Ayew","ST",9,8,0.5,0.9,0.9,1.1],["T. Partey","DM",3,5,0.3,0.7,1.6,1.0]],
+  PAN: [["J. Fajardo","ST",18,6,0.7,1.0,0.9,0.9],["C. Waterman","ST",14,5,0.6,1.0,0.9,0.9],["A. Carrasquilla","CM",8,14,0.4,0.9,1.3,1.4],["A. Godoy","DM",2,4,0.2,0.5,1.8,0.9]],
+};
+
+// ---------- Referees ----------
+// foul/card/red: multipliers on the engine baselines.
+// yel/fpg: indicative career averages for the fact sheet.
+const REFS = {
+  tbc:       { name: "TBC — neutral profile", nat: "—", foul: 1.00, card: 1.00, red: 1.00, yel: 3.6, fpg: 24, note: "Appointment not yet announced; baseline international rates applied." },
+  sampaio:   { name: "Wilton Sampaio", nat: "Brazil", foul: 1.10, card: 1.15, red: 1.20, yel: 4.3, fpg: 27, note: "Whistle-heavy, card-prone — criticised for big-game calls (ENG–FRA, Qatar 22). Lifts foul and card markets." },
+  tello:     { name: "Facundo Tello", nat: "Argentina", foul: 1.05, card: 1.20, red: 1.50, yel: 4.6, fpg: 26, note: "Strictest red-card profile in the pool — once showed 10 reds in one Argentine league match." },
+  makkelie:  { name: "Danny Makkelie", nat: "Netherlands", foul: 0.95, card: 0.95, red: 0.90, yel: 3.3, fpg: 22, note: "Ex-police officer, controlled and conversational — manages games down rather than carding them." },
+  omar:      { name: "Amin Omar", nat: "Egypt", foul: 1.05, card: 1.05, red: 1.10, yel: 3.8, fpg: 25, note: "Experienced CAF official, firm on tactical fouls." },
+  marciniak: { name: "Szymon Marciniak", nat: "Poland", foul: 0.95, card: 0.95, red: 1.00, yel: 3.4, fpg: 22, note: "Qatar 22 final ref. Elite game management, plays advantage, cards only when forced." },
+  letexier:  { name: "François Letexier", nat: "France", foul: 0.95, card: 0.90, red: 1.00, yel: 3.2, fpg: 22, note: "Euro 24 final ref. Modern flow-keeper; low whistle count." },
+  oliver:    { name: "Michael Oliver", nat: "England", foul: 0.90, card: 0.95, red: 1.00, yel: 3.3, fpg: 21, note: "Advantage-heavy, lowest foul count in the pool; cards spike only in spiky games." },
+  taylor:    { name: "Anthony Taylor", nat: "England", foul: 0.95, card: 1.00, red: 1.00, yel: 3.6, fpg: 23, note: "Steady PL profile; firm second-half line on persistent fouling." },
+  turpin:    { name: "Clément Turpin", nat: "France", foul: 1.00, card: 1.00, red: 1.00, yel: 3.6, fpg: 24, note: "Baseline UEFA elite profile." },
+  vincic:    { name: "Slavko Vinčić", nat: "Slovenia", foul: 0.95, card: 0.95, red: 0.90, yel: 3.4, fpg: 23, note: "UCL 24 final ref. Calm, low-drama profile." },
+  kovacs:    { name: "István Kovács", nat: "Romania", foul: 1.05, card: 1.10, red: 1.10, yel: 4.1, fpg: 25, note: "UCL 25 final ref. Books early to set a line — front-loads yellows." },
+  valenzuela:{ name: "Jesús Valenzuela", nat: "Venezuela", foul: 1.10, card: 1.15, red: 1.10, yel: 4.4, fpg: 27, note: "CONMEBOL profile: tolerates duels, then cards accumulate. Strong fit for niggly games." },
+  ramos:     { name: "César Ramos", nat: "Mexico", foul: 1.00, card: 1.00, red: 1.00, yel: 3.7, fpg: 24, note: "CONCACAF's most experienced; balanced profile." },
+  nyberg:    { name: "Glenn Nyberg", nat: "Sweden", foul: 1.00, card: 1.05, red: 1.00, yel: 3.8, fpg: 24, note: "Literal application of the letter of the law; consistent card threshold." },
+  ghorbal:   { name: "Mustapha Ghorbal", nat: "Algeria", foul: 1.05, card: 1.05, red: 1.00, yel: 3.8, fpg: 25, note: "CAF's top-rated official; firm on dissent." },
+  barton:    { name: "Iván Barton", nat: "El Salvador", foul: 1.00, card: 1.00, red: 1.00, yel: 3.6, fpg: 24, note: "Young CONCACAF profile, baseline rates." },
+};
+const REF_POOL = Object.keys(REFS);
+// FIFA-confirmed appointments (matches 1–4, announced 8 Jun 2026)
+const ASSIGNED = { 0: "sampaio", 1: "omar", 2: "tello", 3: "makkelie" };
+
+// ---------- Matchday 1 fixtures ----------
+const FIX = [
+  { h: "MEX", a: "RSA", g: "A", d: "Thu 11 Jun", v: "Estadio Azteca, Mexico City", host: "MEX" },
+  { h: "KOR", a: "CZE", g: "A", d: "Thu 11 Jun", v: "Estadio Akron, Guadalajara", host: null },
+  { h: "CAN", a: "BIH", g: "B", d: "Fri 12 Jun", v: "BMO Field, Toronto", host: "CAN" },
+  { h: "USA", a: "PAR", g: "D", d: "Fri 12 Jun", v: "SoFi Stadium, Los Angeles", host: "USA" },
+  { h: "HAI", a: "SCO", g: "C", d: "Sat 13 Jun", v: "Gillette Stadium, Boston", host: null },
+  { h: "QAT", a: "SUI", g: "B", d: "Sat 13 Jun", v: "Levi's Stadium, Bay Area", host: null },
+  { h: "BRA", a: "MAR", g: "C", d: "Sat 13 Jun", v: "MetLife Stadium, New Jersey", host: null },
+  { h: "AUS", a: "TUR", g: "D", d: "Sat 13 Jun", v: "BC Place, Vancouver", host: null },
+  { h: "GER", a: "CUW", g: "E", d: "Sun 14 Jun", v: "NRG Stadium, Houston", host: null },
+  { h: "NED", a: "JPN", g: "F", d: "Sun 14 Jun", v: "AT&T Stadium, Dallas", host: null },
+  { h: "CIV", a: "ECU", g: "E", d: "Sun 14 Jun", v: "Lincoln Financial Field, Philadelphia", host: null },
+  { h: "SWE", a: "TUN", g: "F", d: "Sun 14 Jun", v: "Estadio BBVA, Monterrey", host: null },
+  { h: "ESP", a: "CPV", g: "H", d: "Mon 15 Jun", v: "Mercedes-Benz Stadium, Atlanta", host: null },
+  { h: "BEL", a: "EGY", g: "G", d: "Mon 15 Jun", v: "Lumen Field, Seattle", host: null },
+  { h: "KSA", a: "URU", g: "H", d: "Mon 15 Jun", v: "Hard Rock Stadium, Miami", host: null },
+  { h: "IRN", a: "NZL", g: "G", d: "Mon 15 Jun", v: "SoFi Stadium, Los Angeles", host: null },
+  { h: "FRA", a: "SEN", g: "I", d: "Tue 16 Jun", v: "MetLife Stadium, New Jersey", host: null },
+  { h: "IRQ", a: "NOR", g: "I", d: "Tue 16 Jun", v: "Gillette Stadium, Boston", host: null },
+  { h: "ARG", a: "ALG", g: "J", d: "Tue 16 Jun", v: "Arrowhead Stadium, Kansas City", host: null },
+  { h: "AUT", a: "JOR", g: "J", d: "Tue 16 Jun", v: "Levi's Stadium, Bay Area", host: null },
+  { h: "POR", a: "COD", g: "K", d: "Wed 17 Jun", v: "NRG Stadium, Houston", host: null },
+  { h: "ENG", a: "CRO", g: "L", d: "Wed 17 Jun", v: "AT&T Stadium, Dallas", host: null },
+  { h: "GHA", a: "PAN", g: "L", d: "Wed 17 Jun", v: "BMO Field, Toronto", host: null },
+  { h: "UZB", a: "COL", g: "K", d: "Wed 17 Jun", v: "Estadio Azteca, Mexico City", host: null },
+];
+
+// ---------- Simulation ----------
+const N = 10000;
+const BASE = 1.32, SHARED = 0.08, EXP = 1.4;
+
+function goalLambdas(idx) {
+  const fx = FIX[idx], H = TEAMS[fx.h], A = TEAMS[fx.a];
+  return [
+    BASE * Math.pow(H.att * A.def, EXP) * (fx.host === fx.h ? 1.10 : 1),
+    BASE * Math.pow(A.att * H.def, EXP) * (fx.host === fx.a ? 1.10 : 1),
+  ];
+}
+// Dedicated goal RNG stream so summaries match full-sim results exactly.
+function drawGoals(idx, i, rngG, lamH, lamA) {
+  const s = pois(rngG, SHARED);
+  return [pois(rngG, lamH) + s, pois(rngG, lamA) + s];
+}
+function simulateLight(idx) {
+  const [lamH, lamA] = goalLambdas(idx);
+  const rngG = mulberry32(20260611 + idx * 7919);
+  let hw = 0, dr = 0;
+  for (let i = 0; i < N; i++) {
+    const [gH, gA] = drawGoals(idx, i, rngG, lamH, lamA);
+    if (gH > gA) hw++; else if (gH === gA) dr++;
+  }
+  return { h: hw / N, d: dr / N, a: 1 - hw / N - dr / N };
+}
+
+function simulateFull(idx, refId) {
+  const fx = FIX[idx], H = TEAMS[fx.h], A = TEAMS[fx.a];
+  const ref = REFS[refId];
+  const [lamH, lamA] = goalLambdas(idx);
+  const rngG = mulberry32(20260611 + idx * 7919);          // goals stream
+  const rng = mulberry32(987654321 + idx * 104729);        // everything else
+  const pH = PLAYERS[fx.h] || [], pA = PLAYERS[fx.a] || [];
+  const nP = pH.length + pA.length;
+  const o = {};
+  ["gH","gA","shH","shA","sotH","sotA","coH","coA","cH","cA"].forEach((k) => (o[k] = new Uint8Array(N)));
+  ["pG","pAs","pS","pSh","pF","pFD","pY","pR"].forEach((k) => (o[k] = Array.from({ length: nP }, () => new Uint8Array(N))));
+  o.players = [...pH.map((p) => ({ p, side: "h" })), ...pA.map((p) => ({ p, side: "a" }))];
+
+  const distribute = (goals, plist, offset, i, kind, rngL) => {
+    // kind: 2 = goalShare index, 3 = assistShare index
+    for (let g = 0; g < goals; g++) {
+      let r = rngL() * 100, cum = 0;
+      for (let k = 0; k < plist.length; k++) {
+        cum += plist[k][kind];
+        if (r < cum) { (kind === 2 ? o.pG : o.pAs)[offset + k][i]++; break; }
+      }
+    }
+  };
+
+  for (let i = 0; i < N; i++) {
+    const [gH, gA] = drawGoals(idx, i, rngG, lamH, lamA);
+    const d = gH - gA;
+    const chH = d < 0 ? 1 + 0.07 * Math.min(3, -d) : d > 0 ? 1 - 0.04 * Math.min(3, d) : 1;
+    const chA = d > 0 ? 1 + 0.07 * Math.min(3, d) : d < 0 ? 1 - 0.04 * Math.min(3, -d) : 1;
+    const sotH = gH + pois(rng, 2.7 * H.att * A.def * H.vol * chH);
+    const sotA = gA + pois(rng, 2.7 * A.att * H.def * A.vol * chA);
+    const shH = sotH + pois(rng, 7.6 * H.vol * Math.sqrt(H.att * A.def) * chH);
+    const shA = sotA + pois(rng, 7.6 * A.vol * Math.sqrt(A.att * H.def) * chA);
+    const coH = pois(rng, 0.30 * shH + 0.9);
+    const coA = pois(rng, 0.30 * shA + 0.9);
+    // team foul environment (feeds match cards + player rates)
+    const fmH = H.foul * ref.foul * (d < 0 ? 1 + 0.06 * Math.min(3, -d) : 1);
+    const fmA = A.foul * ref.foul * (d > 0 ? 1 + 0.06 * Math.min(3, d) : 1);
+    const tfH = pois(rng, 11.3 * fmH), tfA = pois(rng, 11.3 * fmA);
+    let cH = 0, cA = 0;
+    for (let k = 0; k < tfH; k++) if (rng() < 0.125 * H.disc * ref.card) cH++;
+    for (let k = 0; k < tfA; k++) if (rng() < 0.125 * A.disc * ref.card) cA++;
+    o.gH[i] = gH; o.gA[i] = gA; o.shH[i] = shH; o.shA[i] = shA;
+    o.sotH[i] = sotH; o.sotA[i] = sotA; o.coH[i] = coH; o.coA[i] = coA;
+    o.cH[i] = cH; o.cA[i] = cA;
+
+    // goals → scorers; assisted goals (75%) → assist shares, no self-assist
+    distribute(gH, pH, 0, i, 2, rng);
+    distribute(gA, pA, pH.length, i, 2, rng);
+    for (let g = 0; g < gH; g++) if (rng() < 0.75) distribute(1, pH, 0, i, 3, rng);
+    for (let g = 0; g < gA; g++) if (rng() < 0.75) distribute(1, pA, pH.length, i, 3, rng);
+
+    // per-player stats
+    for (let k = 0; k < nP; k++) {
+      const home = k < pH.length;
+      const p = home ? pH[k] : pA[k - pH.length];
+      const ch = home ? chH : chA;
+      const oppDef = home ? A.def : H.def;
+      const fm = home ? fmH / (H.foul * 1) : fmA / (A.foul * 1); // ref + script multiplier
+      const oppFm = home ? fmA / A.foul : fmH / H.foul;
+      const sot = o.pG[k][i] + pois(rng, p[4] * oppDef * ch);
+      const sh = sot + pois(rng, p[5] * Math.sqrt(oppDef) * ch);
+      const pf = pois(rng, p[6] * fm);
+      const pfd = pois(rng, p[7] * oppFm);
+      o.pS[k][i] = sot; o.pSh[k][i] = sh; o.pF[k][i] = pf; o.pFD[k][i] = pfd;
+      const yel = binomHit(rng, pf, 0.13 * ref.card) || rng() < 0.03 * ref.card;
+      o.pY[k][i] = yel ? 1 : 0;
+      o.pR[k][i] = rng() < (0.003 + 0.0025 * pf) * ref.red ? 1 : 0;
+    }
+  }
+  return o;
+}
+
+// ---------- Markets ----------
+function frac(sims, fn) {
+  let c = 0;
+  for (let i = 0; i < N; i++) if (fn(i, sims)) c++;
+  return c / N;
+}
+function quantile(arr, q) {
+  const a = Array.from(arr).sort((x, y) => x - y);
+  return a[Math.min(a.length - 1, Math.floor(q * a.length))];
+}
+function lines3(arr) {
+  const ls = [quantile(arr, 0.3) - 0.5, quantile(arr, 0.5) + 0.5, quantile(arr, 0.75) + 0.5];
+  return [...new Set(ls.map((x) => Math.max(0.5, x)))];
+}
+const MIN_SHOW = 0.002; // hide rungs under 0.2% — beyond pricing relevance
+const mean = (arr) => { let t = 0; for (let i = 0; i < N; i++) t += arr[i]; return t / N; };
+
+function buildMarkets(idx, sims) {
+  const fx = FIX[idx];
+  const Hn = TEAMS[fx.h].n, An = TEAMS[fx.a].n;
+  const mk = (group, label, fn, tab, side = "m", player = null, rung = null) => ({
+    id: `${idx}|${group}|${label}`, gameIdx: idx, group, label, fn, tab, side, player, rung,
+    pct: frac(sims, fn),
+  });
+  const M = [];
+
+  // --- ACCA TAB ---
+  M.push(mk("Result", `${Hn} win`, (i, s) => s.gH[i] > s.gA[i], "acca"));
+  M.push(mk("Result", "Draw", (i, s) => s.gH[i] === s.gA[i], "acca"));
+  M.push(mk("Result", `${An} win`, (i, s) => s.gH[i] < s.gA[i], "acca"));
+  M.push(mk("Result", `${Hn} or draw`, (i, s) => s.gH[i] >= s.gA[i], "acca"));
+  M.push(mk("Result", `${An} or draw`, (i, s) => s.gH[i] <= s.gA[i], "acca"));
+  M.push(mk("Handicap", `${Hn} −1.5`, (i, s) => s.gH[i] - s.gA[i] >= 2, "acca"));
+  M.push(mk("Handicap", `${An} +1.5`, (i, s) => s.gA[i] - s.gH[i] >= -1, "acca"));
+  M.push(mk("Handicap", `${An} −1.5`, (i, s) => s.gA[i] - s.gH[i] >= 2, "acca"));
+  M.push(mk("Handicap", `${Hn} +1.5`, (i, s) => s.gH[i] - s.gA[i] >= -1, "acca"));
+  [1.5, 2.5, 3.5].forEach((L) => {
+    M.push(mk("Goals", `Over ${L}`, (i, s) => s.gH[i] + s.gA[i] > L, "acca"));
+    M.push(mk("Goals", `Under ${L}`, (i, s) => s.gH[i] + s.gA[i] < L, "acca"));
+  });
+  M.push(mk("Goals", "Both teams score", (i, s) => s.gH[i] > 0 && s.gA[i] > 0, "acca"));
+  M.push(mk("Goals", "BTTS — No", (i, s) => !(s.gH[i] > 0 && s.gA[i] > 0), "acca"));
+  lines3(Array.from({ length: N }, (_, i) => sims.coH[i] + sims.coA[i])).forEach((L) => {
+    M.push(mk("Match corners", `Over ${L}`, (i, s) => s.coH[i] + s.coA[i] > L, "acca"));
+    M.push(mk("Match corners", `Under ${L}`, (i, s) => s.coH[i] + s.coA[i] < L, "acca"));
+  });
+  lines3(Array.from({ length: N }, (_, i) => sims.cH[i] + sims.cA[i])).forEach((L) => {
+    M.push(mk("Match cards", `Over ${L}`, (i, s) => s.cH[i] + s.cA[i] > L, "acca"));
+    M.push(mk("Match cards", `Under ${L}`, (i, s) => s.cH[i] + s.cA[i] < L, "acca"));
+  });
+
+  // --- BET BUILDER TAB: player prop ladders ---
+  const ladder = (group, j, name, side, key, rungs, unit) => {
+    rungs.forEach((r) => {
+      const fn = (i, s) => s[key][j][i] >= r;
+      const m = mk(group, `${name} ${r}+ ${unit}`, fn, "bb", side, name, `${r}+`);
+      if (m.pct >= MIN_SHOW) M.push(m);
+    });
+  };
+  sims.players.forEach(({ p, side }, j) => {
+    const name = p[0];
+    ladder("Goals", j, name, side, "pG", [1, 2, 3], "goals");
+    const as = mk("Assists", `${name} 1+ assist`, (i, s) => s.pAs[j][i] >= 1, "bb", side, name, "1+");
+    if (as.pct >= MIN_SHOW) M.push(as);
+    ladder("Shots on target", j, name, side, "pS", [1, 2, 3, 4], "SOT");
+    ladder("Shots", j, name, side, "pSh", [1, 2, 3, 4, 5, 6], "shots");
+    ladder("Fouls committed", j, name, side, "pF", [1, 2, 3, 4, 5], "fouls");
+    ladder("Fouls drawn", j, name, side, "pFD", [1, 2, 3, 4, 5], "fouls drawn");
+    const yc = mk("Cards", `${name} yellow card`, (i, s) => s.pY[j][i] === 1, "bb", side, name, "YC");
+    if (yc.pct >= MIN_SHOW) M.push(yc);
+    const rc = mk("Cards", `${name} red card`, (i, s) => s.pR[j][i] === 1, "bb", side, name, "RC");
+    if (rc.pct >= MIN_SHOW) M.push(rc);
+  });
+
+  // --- simulation averages for headings / player rows ---
+  const avgPair = (kH, kA) => {
+    const h = mean(sims[kH]), a = mean(sims[kA]);
+    return `${(h + a).toFixed(2)} (${h.toFixed(2)} – ${a.toFixed(2)})`;
+  };
+  const accaAvgs = {
+    Goals: avgPair("gH", "gA"),
+    "Match corners": avgPair("coH", "coA"),
+    "Match cards": avgPair("cH", "cA"),
+  };
+  const playerAvgs = {};
+  const KEY = { Goals: "pG", Assists: "pAs", "Shots on target": "pS", Shots: "pSh", "Fouls committed": "pF", "Fouls drawn": "pFD" };
+  sims.players.forEach(({ p }, j) => {
+    Object.entries(KEY).forEach(([g, k]) => (playerAvgs[`${g}|${p[0]}`] = mean(sims[k][j]).toFixed(2)));
+    playerAvgs[`Cards|${p[0]}`] = (mean(sims.pY[j]) + mean(sims.pR[j])).toFixed(2);
+  });
+
+  // --- correct-score grid (rows = home 0..5+, cols = away 0..5+) ---
+  const bucket = (g) => Math.min(g, 5);
+  const scoreGrid = Array.from({ length: 6 }, (_, h) =>
+    Array.from({ length: 6 }, (_, a) => {
+      const lab = `Correct score ${h === 5 ? "5+" : h}–${a === 5 ? "5+" : a}`;
+      return mk("Score", lab, (i, s) => bucket(s.gH[i]) === h && bucket(s.gA[i]) === a, "score");
+    })
+  );
+  return { list: M, accaAvgs, playerAvgs, scoreGrid };
+}
+
+// ---------- Slip pricing ----------
+function priceSlip(legs, getSims) {
+  if (legs.length === 0) return null;
+  const byGame = {};
+  legs.forEach((l) => (byGame[l.gameIdx] = [...(byGame[l.gameIdx] || []), l]));
+  let joint = 1, indep = 1;
+  const gameBreaks = [];
+  Object.entries(byGame).forEach(([gi, ls]) => {
+    const sims = getSims(Number(gi));
+    let c = 0;
+    for (let i = 0; i < N; i++) {
+      let ok = true;
+      for (const l of ls) if (!l.fn(i, sims)) { ok = false; break; }
+      if (ok) c++;
+    }
+    const j = c / N;
+    const pcts = ls.map((l) => frac(sims, l.fn)); // marginals under current ref
+    const ind = pcts.reduce((p, x) => p * x, 1);
+    joint *= j; indep *= ind;
+    gameBreaks.push({ gameIdx: Number(gi), legs: ls, pcts, joint: j, indep: ind });
+  });
+  return { joint, indep, gameBreaks };
+}
+
+// ---------- formatting ----------
+const pc = (p) => (p * 100 < 1 ? (p * 100).toFixed(2) : (p * 100).toFixed(1)) + "%";
+const odds = (p) => (p <= 0 ? "—" : p >= 1 ? "1.00" : (1 / p).toFixed(2));
+
+// ---------- styles ----------
+const C = {
+  bg: "#101418", panel: "#171D24", panel2: "#1D252E", line: "#28323C",
+  txt: "#E8EDF2", mut: "#8A97A3", amber: "#F5B941", grn: "#41D98D", red: "#E5604F",
+};
+const mono = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+const S = {
+  app: { minHeight: "100vh", background: C.bg, color: C.txt, fontFamily: "system-ui, -apple-system, 'Segoe UI', sans-serif", paddingBottom: 170 },
+  wrap: { maxWidth: 760, margin: "0 auto", padding: "0 12px" },
+  eyebrow: { fontSize: 10, letterSpacing: "0.18em", textTransform: "uppercase", color: C.mut, fontWeight: 600 },
+  h1: { fontSize: 26, fontWeight: 800, letterSpacing: "-0.02em", margin: "4px 0 2px", lineHeight: 1.1 },
+  dateHead: { fontSize: 11, letterSpacing: "0.16em", textTransform: "uppercase", color: C.amber, fontWeight: 700, margin: "22px 2px 8px", borderBottom: `1px solid ${C.line}`, paddingBottom: 6 },
+  card: { background: C.panel, border: `1px solid ${C.line}`, borderRadius: 10, marginBottom: 8, overflow: "hidden" },
+  cardHead: { width: "100%", display: "flex", alignItems: "center", gap: 10, padding: "12px 12px", background: "transparent", border: "none", color: C.txt, cursor: "pointer", textAlign: "left", fontFamily: "inherit" },
+  chip: (on) => ({
+    display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8,
+    width: "100%", padding: "9px 11px", borderRadius: 7, cursor: "pointer", textAlign: "left",
+    border: `1px solid ${on ? C.amber : C.line}`, background: on ? "rgba(245,185,65,0.10)" : C.panel2,
+    color: C.txt, fontSize: 13, fontFamily: "inherit",
+  }),
+  rung: (on) => ({
+    flex: "0 0 auto", padding: "5px 8px", borderRadius: 6, cursor: "pointer",
+    border: `1px solid ${on ? C.amber : C.line}`, background: on ? "rgba(245,185,65,0.12)" : C.panel2,
+    color: C.txt, fontSize: 11.5, fontFamily: mono, fontVariantNumeric: "tabular-nums", lineHeight: 1.5,
+  }),
+  pctTxt: { fontFamily: mono, fontSize: 12.5, color: C.grn, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" },
+  groupHead: { fontSize: 10.5, letterSpacing: "0.14em", textTransform: "uppercase", color: C.mut, fontWeight: 700, margin: "14px 0 6px" },
+  tab: (on) => ({
+    flex: 1, padding: "8px 0", fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase",
+    background: on ? C.panel2 : "transparent", color: on ? C.txt : C.mut,
+    border: "none", borderBottom: on ? `2px solid ${C.amber}` : `2px solid transparent`, cursor: "pointer", fontFamily: "inherit",
+  }),
+};
+
+function ProbBar({ h, d, a }) {
+  return (
+    <div style={{ display: "flex", height: 5, borderRadius: 3, overflow: "hidden", marginTop: 7, background: C.line }}>
+      <div style={{ width: `${h * 100}%`, background: C.grn }} />
+      <div style={{ width: `${d * 100}%`, background: C.mut }} />
+      <div style={{ width: `${a * 100}%`, background: C.red }} />
+    </div>
+  );
+}
+
+// ---------- Score distribution grid ----------
+function ScoreGrid({ grid, hFlag, aFlag, selIds, onPick }) {
+  const maxP = Math.max(...grid.flat().map((m) => m.pct));
+  const cell = { width: "13.5%", aspectRatio: "1.5", display: "flex", alignItems: "center", justifyContent: "center", borderRadius: 5, fontFamily: mono, fontSize: 10.5, fontVariantNumeric: "tabular-nums" };
+  const head = { ...cell, color: C.mut, fontWeight: 700, background: "transparent" };
+  const lbl = (i) => (i === 5 ? "5+" : i);
+  return (
+    <div style={{ margin: "12px 0 2px" }}>
+      <div style={{ fontSize: 10.5, letterSpacing: "0.14em", textTransform: "uppercase", color: C.mut, fontWeight: 700, marginBottom: 6 }}>
+        Score distribution <span style={{ textTransform: "none", letterSpacing: 0, fontWeight: 400 }}>· {hFlag} rows, {aFlag} columns · tap a cell to add the correct score</span>
+      </div>
+      <div style={{ display: "flex", gap: 3, marginBottom: 3 }}>
+        <div style={head}>{hFlag}\{aFlag}</div>
+        {grid[0].map((_, a) => <div key={a} style={head}>{lbl(a)}</div>)}
+      </div>
+      {grid.map((row, h) => (
+        <div key={h} style={{ display: "flex", gap: 3, marginBottom: 3 }}>
+          <div style={head}>{lbl(h)}</div>
+          {row.map((m, a) => {
+            const on = selIds.has(m.id);
+            const alpha = maxP > 0 ? Math.min(0.8, (m.pct / maxP) * 0.8) : 0;
+            return (
+              <button key={a} onClick={() => onPick(m)} title={m.label}
+                style={{ ...cell, cursor: "pointer", border: `1px solid ${on ? C.amber : C.line}`,
+                  background: on ? "rgba(245,185,65,0.25)" : `rgba(65,217,141,${alpha})`,
+                  color: m.pct < 0.0005 ? C.mut : C.txt, padding: 0 }}>
+                {m.pct < 0.0005 ? "·" : (m.pct * 100).toFixed(1)}
+              </button>
+            );
+          })}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ---------- Referee fact sheet ----------
+function RefSheet({ idx, refId, onChange }) {
+  const r = REFS[refId];
+  const confirmed = ASSIGNED[idx] === refId && refId !== "tbc";
+  const dial = (v, lo) => (
+    <span style={{ fontFamily: mono, color: v > 1.02 ? C.red : v < 0.98 ? C.grn : C.mut }}>
+      {v > 1.02 ? "▲" : v < 0.98 ? "▼" : "•"} {lo} ×{v.toFixed(2)}
+    </span>
+  );
+  return (
+    <div style={{ background: C.panel2, border: `1px solid ${C.line}`, borderRadius: 8, padding: "10px 12px", margin: "12px 0 2px" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 10, letterSpacing: "0.14em", textTransform: "uppercase", color: C.mut, fontWeight: 700 }}>Referee</span>
+        <select value={refId} onChange={(e) => onChange(e.target.value)}
+          style={{ background: C.panel, color: C.txt, border: `1px solid ${C.line}`, borderRadius: 6, padding: "4px 6px", fontSize: 12.5, fontFamily: "inherit", flex: 1, minWidth: 140 }}>
+          {REF_POOL.map((id) => (
+            <option key={id} value={id}>{REFS[id].name}{REFS[id].nat !== "—" ? ` (${REFS[id].nat})` : ""}</option>
+          ))}
+        </select>
+        {confirmed && (
+          <span style={{ fontSize: 9.5, letterSpacing: "0.1em", textTransform: "uppercase", color: C.grn, border: `1px solid ${C.grn}`, borderRadius: 4, padding: "2px 6px", fontWeight: 700 }}>
+            FIFA confirmed
+          </span>
+        )}
+      </div>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11.5, marginTop: 8, fontFamily: mono, color: C.txt }}>
+        <span>{r.yel.toFixed(1)} yel/gm</span>
+        <span>{r.fpg} fouls/gm</span>
+        {dial(r.foul, "fouls")}
+        {dial(r.card, "cards")}
+        {dial(r.red, "reds")}
+      </div>
+      <div style={{ fontSize: 11.5, color: C.mut, marginTop: 6, lineHeight: 1.5 }}>{r.note}</div>
+    </div>
+  );
+}
+
+// ---------- Game card ----------
+function GameCard({ idx, open, onToggle, markets, summary, selIds, onPick, refId, onRefChange }) {
+  const fx = FIX[idx];
+  const [tab, setTab] = useState("acca");
+  const H = TEAMS[fx.h], A = TEAMS[fx.a];
+
+  // acca tab: group → chips. bb tab: side → group → player ladder rows.
+  const accaGroups = useMemo(() => {
+    if (!markets || tab !== "acca") return [];
+    const g = [];
+    markets.list.filter((m) => m.tab === "acca").forEach((m) => {
+      let G = g.find((x) => x.name === m.group);
+      if (!G) { G = { name: m.group, items: [] }; g.push(G); }
+      G.items.push(m);
+    });
+    return g;
+  }, [markets, tab]);
+
+  const bbSections = useMemo(() => {
+    if (!markets || tab !== "bb") return [];
+    const mkSection = (side, title) => {
+      const items = markets.list.filter((m) => m.tab === "bb" && m.side === side);
+      const groups = [];
+      items.forEach((m) => {
+        let G = groups.find((x) => x.name === m.group);
+        if (!G) { G = { name: m.group, players: [] }; groups.push(G); }
+        let P = G.players.find((x) => x.name === m.player);
+        if (!P) { P = { name: m.player, items: [] }; G.players.push(P); }
+        P.items.push(m);
+      });
+      return { title, groups };
+    };
+    return [mkSection("h", `${H.f} ${H.n}`), mkSection("a", `${A.f} ${A.n}`)];
+  }, [markets, tab]);
+
+  return (
+    <div style={S.card}>
+      <button style={S.cardHead} onClick={onToggle} aria-expanded={open}>
+        <span style={{ fontFamily: mono, fontSize: 10, color: C.mut, border: `1px solid ${C.line}`, borderRadius: 4, padding: "2px 5px" }}>{fx.g}</span>
+        <span style={{ flex: 1, minWidth: 0 }}>
+          <span style={{ fontWeight: 700, fontSize: 14.5 }}>{H.f} {H.n} <span style={{ color: C.mut, fontWeight: 400 }}>v</span> {A.n} {A.f}</span>
+          <span style={{ display: "block", fontSize: 11, color: C.mut, marginTop: 2 }}>{fx.v} · ref: {REFS[refId].name.split(" ").slice(-1)[0]}</span>
+          {summary && <ProbBar h={summary.h} d={summary.d} a={summary.a} />}
+        </span>
+        {summary && (
+          <span style={{ fontFamily: mono, fontSize: 11, color: C.mut, textAlign: "right", lineHeight: 1.5, fontVariantNumeric: "tabular-nums" }}>
+            <span style={{ color: C.grn }}>{Math.round(summary.h * 100)}</span>·{Math.round(summary.d * 100)}·<span style={{ color: C.red }}>{Math.round(summary.a * 100)}</span>
+          </span>
+        )}
+        <span style={{ color: C.mut, fontSize: 12 }}>{open ? "▲" : "▼"}</span>
+      </button>
+      {open && markets && (
+        <div style={{ padding: "0 12px 14px" }}>
+          <RefSheet idx={idx} refId={refId} onChange={onRefChange} />
+          <ScoreGrid grid={markets.scoreGrid} hFlag={H.f} aFlag={A.f} selIds={selIds} onPick={onPick} />
+          <div style={{ display: "flex", borderBottom: `1px solid ${C.line}`, marginTop: 8 }}>
+            <button style={S.tab(tab === "acca")} onClick={() => setTab("acca")}>Acca markets</button>
+            <button style={S.tab(tab === "bb")} onClick={() => setTab("bb")}>Player props</button>
+          </div>
+
+          {tab === "acca" && accaGroups.map((G) => (
+            <div key={G.name}>
+              <div style={S.groupHead}>
+                {G.name}
+                {markets.accaAvgs[G.name] && (
+                  <span style={{ fontFamily: mono, color: C.grn, marginLeft: 8, textTransform: "none", letterSpacing: 0 }}>
+                    avg {markets.accaAvgs[G.name]}
+                  </span>
+                )}
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))", gap: 6 }}>
+                {G.items.map((m) => (
+                  <button key={m.id} style={S.chip(selIds.has(m.id))} onClick={() => onPick(m)}>
+                    <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.label}</span>
+                    <span style={S.pctTxt}>{pc(m.pct)} <span style={{ color: C.amber }}>{odds(m.pct)}</span></span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+
+          {tab === "bb" && bbSections.map((sec) => (
+            <div key={sec.title}>
+              <div style={{ fontSize: 13, fontWeight: 800, marginTop: 16, paddingBottom: 5, borderBottom: `1px solid ${C.line}`, color: C.amber }}>
+                {sec.title}
+              </div>
+              {sec.groups.map((G) => (
+                <div key={G.name}>
+                  <div style={S.groupHead}>{G.name}</div>
+                  {G.players.map((P) => (
+                    <div key={P.name} style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 0", flexWrap: "wrap" }}>
+                      <span style={{ fontSize: 12.5, minWidth: 130, fontWeight: 600 }}>
+                        {P.name}
+                        <span style={{ fontFamily: mono, color: C.grn, fontWeight: 400, fontSize: 11, marginLeft: 6 }}>
+                          ({markets.playerAvgs[`${G.name}|${P.name}`]})
+                        </span>
+                      </span>
+                      <span style={{ display: "flex", gap: 5, flexWrap: "wrap", flex: 1 }}>
+                        {P.items.map((m) => (
+                          <button key={m.id} style={S.rung(selIds.has(m.id))} onClick={() => onPick(m)} title={m.label}>
+                            {m.rung} <span style={{ color: C.grn }}>{pc(m.pct)}</span>
+                          </button>
+                        ))}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          ))}
+
+          <div style={{ fontSize: 10.5, color: C.mut, marginTop: 12 }}>
+            % of 10,000 sims in which the selection lands · tap a rung to add it · fair odds shown in the slip · rungs under 0.2% hidden
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  const simCache = useRef(new Map());   // key `${idx}|${refId}`
+  const mktCache = useRef(new Map());
+  const [openIdx, setOpenIdx] = useState(null);
+  const [legs, setLegs] = useState([]);
+  const [slipOpen, setSlipOpen] = useState(false);
+  const [refSel, setRefSel] = useState(() => FIX.map((_, i) => ASSIGNED[i] || "tbc"));
+
+  const summaries = useMemo(() => FIX.map((_, i) => simulateLight(i)), []);
+
+  const getSims = (i) => {
+    const key = `${i}|${refSel[i]}`;
+    if (!simCache.current.has(key)) simCache.current.set(key, simulateFull(i, refSel[i]));
+    return simCache.current.get(key);
+  };
+  const getMarkets = (i) => {
+    const key = `${i}|${refSel[i]}`;
+    if (!mktCache.current.has(key)) mktCache.current.set(key, buildMarkets(i, getSims(i)));
+    return mktCache.current.get(key);
+  };
+  const changeRef = (i, refId) => {
+    setRefSel((rs) => rs.map((r, k) => (k === i ? refId : r)));
+    // selected legs keep their predicates; slip re-prices automatically under the new ref
+  };
+
+  const toggleGame = (i) => setOpenIdx(openIdx === i ? null : i);
+  const selIds = new Set(legs.map((l) => l.id));
+  const pick = (m) =>
+    setLegs((ls) => (ls.some((l) => l.id === m.id) ? ls.filter((l) => l.id !== m.id) : [...ls, m]));
+
+  const slip = priceSlip(legs, getSims);
+  const corr = slip ? slip.joint - slip.indep : 0;
+  const corrLabel = !slip || legs.length < 2 ? null
+    : Math.abs(corr) < 0.003 ? { t: "≈ independent legs", c: C.mut }
+    : corr > 0 ? { t: `correlation boost +${(corr * 100).toFixed(1)} pp`, c: C.grn }
+    : { t: `correlation drag −${(Math.abs(corr) * 100).toFixed(1)} pp`, c: C.red };
+
+  const dates = [...new Set(FIX.map((f) => f.d))];
+
+  return (
+    <div style={S.app}>
+      <div style={S.wrap}>
+        <header style={{ padding: "22px 2px 4px" }}>
+          <div style={S.eyebrow}>World Cup 26 · Matchday One · 24 fixtures</div>
+          <h1 style={S.h1}>The Pricing Desk</h1>
+          <div style={{ fontSize: 12, color: C.mut, fontFamily: mono }}>
+            10,000 seeded sims per game · ref-adjusted · joint pricing within games, independent across
+          </div>
+        </header>
+
+        {dates.map((d) => (
+          <section key={d}>
+            <div style={S.dateHead}>{d}</div>
+            {FIX.map((f, i) => f.d === d && (
+              <GameCard key={i} idx={i} open={openIdx === i} onToggle={() => toggleGame(i)}
+                markets={openIdx === i ? getMarkets(i) : null}
+                summary={summaries[i]} selIds={selIds} onPick={pick}
+                refId={refSel[i]} onRefChange={(r) => changeRef(i, r)} />
+            ))}
+          </section>
+        ))}
+
+        <footer style={{ fontSize: 10.5, color: C.mut, margin: "26px 2px 10px", lineHeight: 1.6 }}>
+          Model fair odds, not predictions — compare against bookmaker prices and only bet where your price beats theirs.
+          Player rates and goal/assist shares are priors assuming expected line-ups — confirm XIs and referee appointments
+          before kick-off (only matches 1–4 are FIFA-confirmed). Ref averages are indicative career rates, not scraped data.
+          Treat edges under ~5% as noise. 18+ · BeGambleAware.org
+        </footer>
+      </div>
+
+      {/* ---------- Slip ---------- */}
+      <div style={{ position: "fixed", left: 0, right: 0, bottom: 0, background: "#0C1014", borderTop: `1px solid ${C.line}`, boxShadow: "0 -8px 24px rgba(0,0,0,0.5)" }}>
+        <div style={{ maxWidth: 760, margin: "0 auto", padding: "10px 14px" }}>
+          {legs.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: C.mut, padding: "6px 0" }}>
+              Slip empty — tap selections to price a bet builder or acca.
+            </div>
+          ) : (
+            <>
+              <button onClick={() => setSlipOpen(!slipOpen)} style={{ width: "100%", background: "none", border: "none", color: C.txt, cursor: "pointer", display: "flex", justifyContent: "space-between", alignItems: "baseline", padding: 0, fontFamily: "inherit" }}>
+                <span style={{ fontSize: 12, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase" }}>
+                  Slip · {legs.length} leg{legs.length > 1 ? "s" : ""} {slipOpen ? "▾" : "▴"}
+                </span>
+                <span style={{ fontFamily: mono, fontSize: 15, fontVariantNumeric: "tabular-nums" }}>
+                  <span style={{ color: C.grn }}>{pc(slip.joint)}</span>{" "}
+                  <span style={{ color: C.amber, fontWeight: 700 }}>{odds(slip.joint)}</span>
+                </span>
+              </button>
+              {corrLabel && (
+                <div style={{ fontFamily: mono, fontSize: 11, marginTop: 3, color: corrLabel.c }}>
+                  {corrLabel.t} · if priced independently: {pc(slip.indep)} ({odds(slip.indep)})
+                </div>
+              )}
+              {slipOpen && (
+                <div style={{ marginTop: 8, maxHeight: "42vh", overflowY: "auto" }}>
+                  {slip.gameBreaks.map((gb) => {
+                    const fx = FIX[gb.gameIdx];
+                    return (
+                      <div key={gb.gameIdx} style={{ borderTop: `1px solid ${C.line}`, padding: "8px 0" }}>
+                        <div style={{ fontSize: 11, color: C.mut, marginBottom: 4 }}>
+                          {TEAMS[fx.h].n} v {TEAMS[fx.a].n} · ref {REFS[refSel[gb.gameIdx]].name}
+                          {gb.legs.length > 1 && (
+                            <span style={{ fontFamily: mono }}>
+                              {" "}· joint {pc(gb.joint)} vs indep {pc(gb.indep)}
+                            </span>
+                          )}
+                        </div>
+                        {gb.legs.map((l, li) => (
+                          <div key={l.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 13, padding: "3px 0" }}>
+                            <span>{l.label}</span>
+                            <span style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                              <span style={{ fontFamily: mono, fontSize: 12, color: C.grn }}>{pc(gb.pcts[li])}</span>
+                              <button onClick={() => pick(l)} aria-label={`Remove ${l.label}`} style={{ background: "none", border: `1px solid ${C.line}`, color: C.mut, borderRadius: 5, cursor: "pointer", fontSize: 11, padding: "2px 7px", fontFamily: "inherit" }}>✕</button>
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
+                  <button onClick={() => setLegs([])} style={{ width: "100%", marginTop: 6, padding: "8px 0", background: C.panel2, border: `1px solid ${C.line}`, color: C.mut, borderRadius: 7, cursor: "pointer", fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", fontFamily: "inherit" }}>
+                    Clear slip
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
